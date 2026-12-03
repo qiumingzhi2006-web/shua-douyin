@@ -59,6 +59,15 @@ window.__ModuleLoader__.load({
       on: '开',
       off: '关',
       unlimited: '无上限',
+      ownerTitle: '谁是主人',
+      ownerQq: '主人 QQ',
+      ownerQqHint: '主人在 QQ 上的号，她认人时用',
+      ownerDouyin: '主人抖音昵称',
+      ownerDouyinHint: '抖音上哪个昵称是主人本人，比如「来生缘」',
+      ownerUid: '主人抖音 uid',
+      ownerUidHint: '可选。私信对端的 uid，填了认得更准',
+      ownerNote: '补充说明',
+      ownerNoteHint: '可选。比如你们互相怎么称呼',
     }
 
     const EN = {
@@ -103,6 +112,15 @@ window.__ModuleLoader__.load({
       on: 'On',
       off: 'Off',
       unlimited: 'No limit',
+      ownerTitle: 'Who is the owner',
+      ownerQq: 'Owner QQ',
+      ownerQqHint: 'The owner’s QQ number, used when she recognises people',
+      ownerDouyin: 'Owner Douyin nickname',
+      ownerDouyinHint: 'Which Douyin nickname is the owner, e.g. 来生缘',
+      ownerUid: 'Owner Douyin uid',
+      ownerUidHint: 'Optional. The DM peer uid; filling it in makes recognition precise',
+      ownerNote: 'Notes',
+      ownerNoteHint: 'Optional. How you two address each other, etc.',
     }
 
     const STYLES = `
@@ -267,6 +285,35 @@ window.__ModuleLoader__.load({
         ? t('saved')
         : notice && notice.startsWith('failed:') ? t('failed', { msg: notice.slice(7) }) : null
 
+      const owner = cfg.owner || {}
+
+      const ownerCard = h('div', { className: 'sdCard', key: 'owner' },
+        h('p', { className: 'sdCardTitle' }, t('ownerTitle')),
+        h(Row, { key: 'qq', label: t('ownerQq'), hint: t('ownerQqHint') },
+          h('input', {
+            className: 'sdText', type: 'text', placeholder: '3411537768',
+            value: owner.qq || '',
+            onChange: (event) => mergeInner('owner', { qq: event.target.value }),
+          })),
+        h(Row, { key: 'nick', label: t('ownerDouyin'), hint: t('ownerDouyinHint') },
+          h('input', {
+            className: 'sdText', type: 'text', placeholder: '来生缘',
+            value: owner.douyinNick || '',
+            onChange: (event) => mergeInner('owner', { douyinNick: event.target.value }),
+          })),
+        h(Row, { key: 'uid', label: t('ownerUid'), hint: t('ownerUidHint') },
+          h('input', {
+            className: 'sdText', type: 'text', placeholder: '66601832361',
+            value: owner.douyinUid || '',
+            onChange: (event) => mergeInner('owner', { douyinUid: event.target.value }),
+          })),
+        h(Row, { key: 'note', label: t('ownerNote'), hint: t('ownerNoteHint') },
+          h('input', {
+            className: 'sdText', type: 'text', placeholder: '',
+            value: owner.note || '',
+            onChange: (event) => mergeInner('owner', { note: event.target.value }),
+          })))
+
       const interactCard = h('div', { className: 'sdCard', key: 'interact' },
         h('p', { className: 'sdCardTitle' }, t('interact')),
         h(Row, { key: 'like', label: t('like') },
@@ -343,7 +390,7 @@ window.__ModuleLoader__.load({
             type: 'button', className: 'sdButton sdButtonPrimary', disabled: busy, onClick: save, key: 'save',
           }, busy ? t('saving') : t('save'))))
 
-      return shell([heading, interactCard, feedCard, atCard, earCard, footer])
+      return shell([heading, ownerCard, interactCard, feedCard, atCard, earCard, footer])
     }
 
     function PanelIcon({ size }) {

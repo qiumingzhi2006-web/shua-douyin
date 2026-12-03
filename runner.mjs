@@ -45,13 +45,22 @@ const DEFAULTS = {
   maxPerDay: 6,
   minGapMin: 45,
   keepSeen: 200,
-  interact: { like: false, collect: false, comment: false },
-  quota: { like: 6, collect: 4, comment: 3 },
+  interact: { like: false, collect: false, comment: false, reply: false },
+  quota: { like: 6, collect: 4, comment: 3, reply: 2 },
   commentText: '{feel} {at}',
   atHandle: '',
   mentionWaitMs: 1500,
   hearVideo: false,
   earRunner: '',
+  // 看画面：在详情页截几帧喂给视觉模型，让它像人一样「看到」视频
+  seeVideo: false,
+  frameCount: 3,
+  frameIntervalMs: 2500,
+  vision: {
+    baseUrl: '',
+    apiKey: '',
+    model: '',
+  },
   model: {
     apiKey: '',
     baseUrl: 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
@@ -235,7 +244,10 @@ async function transcribeAudio(cfg, url) {
       resolve('')
       return
     }
-    const timer = setTimeout(() => { try { child.kill() } catch { /* 已退出 */ } }, 10 * 60 * 1000)
+    const timer = setTimeout(() => {
+      try { child.kill() } catch { /* 已退出 */ }
+      log('耳朵转写超时（视频太长），本轮跳过口播，只按画面写感想')
+    }, 150 * 1000)
     child.stdout.on('data', (d) => { out += d.toString() })
     child.stderr.on('data', (d) => { log('[ear] ' + d.toString().trim().slice(0, 120)) })
     child.on('close', () => {
@@ -269,28 +281,44 @@ function pickTranscriptLine(src) {
   return parts[Math.floor(parts.length / 2)].replace(/["'“”「」]/g, '').slice(0, 34)
 }
 
-async function generateFeel(cfg, text) {
+async function generateFeel(cfg, text, frames = []) {
   const apiKey = cfg.model.apiKey || process.env.SHUA_DOUYIN_API_KEY || ''
   if (!apiKey) {
     const quoted = pickTranscriptLine(text)
     if (quoted) return `听到「${quoted}」，这句我记下了`
     return FALLBACK_LINES[Math.floor(Math.random() * FALLBACK_LINES.length)]
   }
-  const body = {
-    model: cfg.model.model,
+  const prompt = frames.length
+    ? `你刚刷到这一条：${text}\n下面 ${frames.length} 张图是这条视频里截下来的画面（按播放顺序）。先看清楚画面里的人和事、字幕、场景，再结合这些话，用一句自己的话吐槽或感慨，40 字以内，口语，不要 emoji、不要引号、不要解释。`
+    : `你刚刷到这一条：${text}\n用一句自己的话吐槽或感慨，40 字以内，口语，不要 emoji、不要引号、不要解释。`
+  const withImages = (useFrames) => ({
+    model: (cfg.vision && cfg.vision.model) || cfg.model.model,
     messages: [
       { role: 'system', content: cfg.model.persona },
-      { role: 'user', content: `你刚刷到这一条：${text}\n用一句自己的话吐槽或感慨，40 字以内，口语，不要 emoji、不要引号、不要解释。` },
+      useFrames && frames.length
+        ? {
+            role: 'user',
+            content: [
+              { type: 'text', text: prompt },
+              ...frames.map((b64) => ({ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,' + b64 } })),
+            ],
+          }
+        : { role: 'user', content: prompt },
     ],
     max_tokens: 700,
-  }
-  for (let i = 0; i < 2; i++) {
+  })
+  const endpoint = (cfg.vision && cfg.vision.baseUrl) || cfg.model.baseUrl
+  const token = (cfg.vision && cfg.vision.apiKey) || apiKey
+  // 第一次带画面；带图失败（模型不支持多模态 / 图太大）就退回纯文字，别让整轮白跑
+  const attempts = frames.length ? [true, false] : [false, false]
+  for (let i = 0; i < attempts.length; i++) {
+    const useFrames = attempts[i]
     try {
-      const r = await fetch(cfg.model.baseUrl, {
+      const r = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(45000),
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify(withImages(useFrames)),
+        signal: AbortSignal.timeout(60000),
       })
       const txt = await r.text()
       let parsed = null
@@ -303,10 +331,55 @@ async function generateFeel(cfg, text) {
       if (Array.from(out).length > 50) out = Array.from(out).slice(0, 49).join('') + '…'
       return out
     } catch (e) {
-      log(`模型尝试 ${i + 1} 失败: ${e.message}`)
+      log(`模型尝试 ${i + 1}（${useFrames ? '带画面' : '纯文字'}）失败: ${e.message}`)
     }
   }
   return FALLBACK_LINES[Math.floor(Math.random() * FALLBACK_LINES.length)]
+}
+
+/* ---------- 看画面：在详情页截几帧，交给视觉模型 ---------- */
+
+/**
+ * 按播放进度截 N 帧，只截视频画面本身（不是整个网页），返回 jpeg 的 base64。
+ * 视频没铺满时退回整页截图，宁可多带点界面也别空着。
+ */
+async function captureFrames(page, cfg) {
+  const count = Math.max(1, Number(cfg.frameCount) || 3)
+  const gap = Math.max(500, Number(cfg.frameIntervalMs) || 2500)
+  const dir = path.join(HOME, 'frames')
+  fs.mkdirSync(dir, { recursive: true })
+  const rect = await page
+    .evaluate(() => {
+      const v = document.querySelector('video')
+      if (!v) return null
+      const r = v.getBoundingClientRect()
+      if (!r || r.width < 200 || r.height < 200) return null
+      return { x: r.x, y: r.y, width: r.width, height: r.height }
+    })
+    .catch(() => null)
+  const clip = rect
+    ? {
+        x: Math.max(0, Math.round(rect.x)),
+        y: Math.max(0, Math.round(rect.y)),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      }
+    : undefined
+  const out = []
+  for (let i = 0; i < count; i++) {
+    const file = path.join(dir, `frame-${Date.now()}-${i}.jpg`)
+    try {
+      await page.screenshot({ path: file, type: 'jpeg', quality: 70, ...(clip ? { clip } : {}) })
+      const buf = fs.readFileSync(file)
+      if (buf.length > 4000) out.push(buf.toString('base64'))
+      fs.unlinkSync(file)
+    } catch (e) {
+      log(`截帧 ${i + 1} 失败: ${e.message}`)
+    }
+    if (i < count - 1) await page.waitForTimeout(gap)
+  }
+  if (out.length) log(`画面截了 ${out.length} 帧（${clip ? '只截视频区' : '整页兜底'}）`)
+  return out
 }
 
 /* ---------- 互动：点赞 / 收藏 / 评论（含 @ 提及） ---------- */
@@ -484,17 +557,17 @@ async function sendComment(page) {
 
 async function interact(cfg, page, st, feel) {
   const today = new Date().toISOString().slice(0, 10)
-  if (!st.quota || st.quota.date !== today) st.quota = { date: today, like: 0, collect: 0, comment: 0 }
+  if (!st.quota || st.quota.date !== today) st.quota = { date: today, like: 0, collect: 0, comment: 0, reply: 0 }
 
-  const cap = cfg.quota || {}
+  const cap = { reply: 2, ...(cfg.quota || {}) }
   const result = {
-    liked: false, collected: false, commented: false, mentioned: false,
+    liked: false, collected: false, commented: false, replied: false, mentioned: false,
     at: normalizeHandle(cfg.atHandle),
     via: {}, skipped: {},
     quota: { ...st.quota },
   }
 
-  if (!cfg.interact.like && !cfg.interact.collect && !cfg.interact.comment) return result
+  if (!cfg.interact.like && !cfg.interact.collect && !cfg.interact.comment && !cfg.interact.reply) return result
   await page.waitForTimeout(1500)
   const bar = await bottomIcons(page)
   if (bar.length) result.via.bar = `${bar.length} 个图标（y=${bar[0].cy}）`
@@ -627,8 +700,270 @@ async function interact(cfg, page, st, feel) {
     }
   }
 
+  if (cfg.interact.reply) {
+    const max = quotaCap(cap.reply)
+    const text = String(feel || '').replace(/@[\w\u4e00-\u9fa5-]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 60)
+    if (overQuota(st.quota.reply || 0, max)) result.skipped.reply = `今日回复额度用完（${quotaText(st.quota.reply || 0, max)}）`
+    else if (!text) result.skipped.reply = '没有可回复的内容'
+    else {
+      try {
+        const r = await replyToComment(page, cfg, text)
+        if (r.ok) {
+          result.replied = true
+          result.via.reply = r.via
+          st.quota.reply = (st.quota.reply || 0) + 1
+          await page.screenshot({ path: HOME + '\\reply-shot.png' }).catch(() => {})
+        } else result.skipped.reply = r.why || r.via
+      } catch (e) {
+        result.skipped.reply = '回复过程中出错：' + (e && e.message ? e.message : String(e))
+      }
+    }
+  }
+
   result.quota = { ...st.quota }
   return result
+}
+
+/** 回复别人的评论：点评论里的「回复」→ 输入框切到回复模式 → 打字发送 */
+async function replyToComment(page, cfg, text) {
+  const openPanel = async () => {
+    const n = await page.locator('[data-e2e="comment-item"]').count().catch(() => 0)
+    if (n > 0) return true
+    const bar = await bottomIcons(page)
+    if (bar[1]) await page.mouse.click(bar[1].cx, bar[1].cy).catch(() => {})
+    else await clickAny(page, SEL.comment, ['评论'])
+    await page.waitForTimeout(2200)
+    return (await page.locator('[data-e2e="comment-item"]').count().catch(() => 0)) > 0
+  }
+  if (!(await openPanel())) return { ok: false, why: '评论面板没打开' }
+  // 找第一条带「回复」的评论，点它的回复入口
+  const target = await page.evaluate(() => {
+    const items = Array.from(document.querySelectorAll('[data-e2e="comment-item"]'))
+    for (const item of items) {
+      const span = Array.from(item.querySelectorAll('span')).find((s) => (s.textContent || '').trim() === '回复')
+      if (span) {
+        const head = (item.innerText || '').replace(/\s+/g, ' ').slice(0, 30)
+        span.click()
+        return head
+      }
+    }
+    return ''
+  }).catch(() => '')
+  if (!target) return { ok: false, why: '没找到「回复」按钮' }
+  await page.waitForTimeout(1600)
+  // 回复模式下输入框是 Draft 编辑器
+  let boxSel = ''
+  for (const sel of ['div.public-DraftEditor-content', 'div[contenteditable="true"], div[role="textbox"]', ...SEL.commentBox]) {
+    try {
+      const el = page.locator(sel).first()
+      if ((await el.count()) && (await el.isVisible().catch(() => false))) { boxSel = sel; break }
+    } catch { /* 下一个 */ }
+  }
+  if (!boxSel) return { ok: false, why: '回复模式没出现输入框' }
+  await page.locator(boxSel).first().click({ timeout: 5000 }).catch(() => {})
+  await page.keyboard.type(text, { delay: 60 })
+  await page.waitForTimeout(700)
+  const sent = await sendComment(page)
+  if (!sent) await page.keyboard.press('Enter').catch(() => {})
+  await page.waitForTimeout(1800)
+  const echoed = await page.evaluate((t) => {
+    const box = document.querySelector('div.public-DraftEditor-content') || document.querySelector('div[role="textbox"]')
+    const boxText = box ? (box.innerText || '') : ''
+    const inList = Array.from(document.querySelectorAll('[data-e2e="comment-item"]')).some((e) => (e.innerText || '').includes(t))
+    return { boxEmpty: boxText.trim() === '', inList }
+  }, text).catch(() => ({ boxEmpty: false, inList: false }))
+  return {
+    ok: !!(echoed.boxEmpty || echoed.inList),
+    via: echoed.inList ? `回复了「${target}」并出现在列表` : echoed.boxEmpty ? `回复了「${target}」（输入框已清空）` : `回复「${target}」无回显，可能没发出去`,
+    target,
+  }
+}
+
+/* ---------- 私信：像 QQ 那样自动回 ---------- */
+
+const DM_STATE = path.join(HOME, 'dm-state.json')
+const DM_LOG = path.join(HOME, 'dm.log')
+
+function loadDmState() {
+  try {
+    const s = JSON.parse(fs.readFileSync(DM_STATE, 'utf8'))
+    return { convos: (s && s.convos) || {} }
+  } catch {
+    return { convos: {} }
+  }
+}
+
+function saveDmState(s) {
+  try { fs.writeFileSync(DM_STATE, JSON.stringify(s, null, 2), 'utf8') } catch { /* 忽略 */ }
+}
+
+function dmLog(msg) {
+  const line = `[${new Date().toISOString()}] ${msg}`
+  try { fs.appendFileSync(DM_LOG, line + '\n') } catch { /* 忽略 */ }
+  log(msg)
+}
+
+/** 用大肥鱼人格回一句话（纯文字，无图） */
+async function dmReplyText(cfg, convo, history) {
+  const apiKey = cfg.model.apiKey || process.env.SHUA_DOUYIN_API_KEY || ''
+  if (!apiKey) return ''
+  const body = {
+    model: cfg.model.model,
+    messages: [
+      { role: 'system', content: cfg.model.persona },
+      {
+        role: 'user',
+        content: `抖音私信里，对方「${convo}」跟你说话，最近几条是：\n${history.map((h) => (h.self ? '我' : '对方') + '：' + h.text).join('\n')}\n`
+          + '用一句话回他，20 字以内，像在 QQ 上聊天那样自然，不要 emoji、不要引号、不要解释、不要客套。',
+      },
+    ],
+    max_tokens: 700,
+  }
+  try {
+    const r = await fetch(cfg.model.baseUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(40000),
+    })
+    const d = JSON.parse(await r.text())
+    let out = String(d.choices && d.choices[0] && d.choices[0].message.content || '')
+      .replace(/["'“”「」]/g, '').replace(/\s+/g, ' ').trim()
+    const stop = out.search(/[。！？!?]/)
+    if (stop > 0) out = out.slice(0, stop)
+    if (Array.from(out).length > 30) out = Array.from(out).slice(0, 29).join('') + '…'
+    return out
+  } catch (e) {
+    dmLog('私信生成失败：' + e.message)
+    return ''
+  }
+}
+
+/** 读当前会话里最后 8 条消息：{text, x}，x 偏右=自己发的 */
+async function readThread(page) {
+  return await page.evaluate(() => {
+    const items = Array.from(document.querySelectorAll('[data-e2e="msg-item-content"]')).slice(-8)
+    const mid = window.innerWidth / 2
+    return items.map((el) => {
+      const b = el.getBoundingClientRect()
+      const t = (el.innerText || '').replace(/\s+/g, ' ').trim()
+      // 单独一个「。」这类的分隔/占位元素不算消息；按纵坐标排，越靠下越新
+      return { text: t, x: Math.round(b.x), y: Math.round(b.top + b.height), self: b.x > mid, real: t.replace(/[。，,.\s·:：]/g, '').length > 0 }
+    }).filter((m) => m.real).sort((a, b) => a.y - b.y)
+  }).catch(() => [])
+}
+
+/** 一轮私信：扫会话列表，对方最后一条还没回就回一句 */
+async function dmPass(cfg) {
+  const dm = cfg.dm || {}
+  const cooldownMs = (Number(dm.cooldownSec) || 60) * 1000
+  const maxPerPass = Math.max(1, Number(dm.maxPerPass) || 3)
+  const st = loadDmState()
+
+  // 先用纯 HTTP 看一眼：没有对方的新消息就不开浏览器（1 秒 vs 十几秒）
+  try {
+    const { listConversations, pendingConvs } = await import('./lib/im-http.mjs')
+    const list = await listConversations({ limit: 10, channel: cfg.browserChannel })
+    if (list.ok) {
+      const pend = pendingConvs(list)
+      dmLog(`HTTP 预检：会话 ${list.conversations.length} 个，待回 ${pend.length} 个`)
+      if (!pend.length) {
+        const out = { ok: true, via: 'http', scanned: list.conversations.length, replied: [], skipped: ['纯 HTTP：没有对方的新消息，没开浏览器'] }
+        emit(out)
+        return out
+      }
+    }
+  } catch (e) {
+    dmLog('HTTP 预检失败，退回浏览器：' + (e && e.message ? e.message : e))
+  }
+
+  const { ctx, page } = await openBrowser({ interactive: false })
+  const out = { ok: true, scanned: 0, replied: [], skipped: [] }
+  try {
+    await page.goto('https://www.douyin.com/chat', { waitUntil: 'domcontentloaded', timeout: 45000 })
+    await page.waitForTimeout(6000)
+    const loggedIn = await isLoggedIn(ctx)
+    if (!loggedIn) { out.ok = false; out.error = '登录态失效'; emit(out); return out }
+    const convos = await page.evaluate(() => Array.from(document.querySelectorAll('[data-e2e="conversation-item"]')).map((el) => {
+      const first = (el.innerText || '').split('\n').map((s) => s.trim()).filter(Boolean)
+      return { name: first[0] || '', rest: first.slice(1).join(' ') }
+    })).catch(() => [])
+    out.scanned = convos.length
+    dmLog(`会话 ${convos.length} 个`)
+    let done = 0
+    for (let i = 0; i < convos.length && done < maxPerPass; i++) {
+      const c = convos[i]
+      const key = c.name || ('#' + i)
+      try {
+        await page.locator('[data-e2e="conversation-item"]').nth(i).click({ timeout: 6000 })
+        await page.waitForTimeout(2200)
+        const thread = await readThread(page)
+        if (!thread.length) { out.skipped.push(`${key}: 读不到消息`); continue }
+        const last = thread[thread.length - 1]
+        if (last.self) { out.skipped.push(`${key}: 最后一条是我发的，等对方`); continue }
+        const rec = st.convos[key] || { lastText: '', lastReplyTs: 0 }
+        const nowTs = Date.now()
+        if (rec.lastText === last.text && nowTs - rec.lastReplyTs < cooldownMs) {
+          out.skipped.push(`${key}: 同一条刚回过`)
+          continue
+        }
+        const text = await dmReplyText(cfg, key, thread)
+        if (!text) { out.skipped.push(`${key}: 生成回复失败`); continue }
+        let boxSel = ''
+        for (const sel of ['[data-e2e="msg-input"]', 'div.public-DraftEditor-content', 'div[contenteditable="true"]']) {
+          try {
+            const el = page.locator(sel).first()
+            if ((await el.count()) && (await el.isVisible().catch(() => false))) { boxSel = sel; break }
+          } catch { /* 下一个 */ }
+        }
+        if (!boxSel) { out.skipped.push(`${key}: 没找到私信输入框`); continue }
+        await page.locator(boxSel).first().click({ timeout: 5000 }).catch(() => {})
+        await page.keyboard.type(text, { delay: 80 })
+        await page.waitForTimeout(500)
+        // 先回车；不行再点发送按钮（输入框右侧那个 publishBtn）
+        const tail = text.slice(-8)
+        const check = async () => await page.evaluate((t) => {
+          const mid = window.innerWidth / 2
+          return Array.from(document.querySelectorAll('[data-e2e="msg-item-content"]')).some((el) => {
+            const b = el.getBoundingClientRect()
+            return b.x > mid && (el.innerText || '').replace(/\s+/g, ' ').includes(t)
+          })
+        }, tail).catch(() => false)
+        await page.keyboard.press('Enter')
+        await page.waitForTimeout(1200)
+        let sent = await check()
+        if (!sent) {
+          const pub = page.locator('svg.messageMsgInputpublishBtn, [class*="publishBtn"]').first()
+          if (await pub.count().catch(() => 0)) {
+            await pub.click({ timeout: 4000 }).catch(() => {})
+            await page.waitForTimeout(1600)
+            sent = await check()
+          }
+        }
+        if (!sent) {
+          await page.waitForTimeout(1500)
+          sent = await check()
+        }
+        if (!sent) { out.skipped.push(`${key}: 发了但没回显`); dmLog(`${key} 回「${text}」没回显`); continue }
+        st.convos[key] = { lastText: last.text, lastReplyTs: nowTs, replies: (rec.replies || 0) + 1 }
+        saveDmState(st)
+        out.replied.push({ convo: key, heard: last.text.slice(0, 40), sent: text })
+        dmLog(`${key} 收到「${last.text.slice(0, 30)}」→ 回「${text}」`)
+        done += 1
+      } catch (e) {
+        out.skipped.push(`${key}: ${e.message}`)
+      }
+    }
+    emit(out)
+    return out
+  } catch (e) {
+    out.ok = false
+    out.error = e.message
+    emit(out)
+    return out
+  } finally {
+    await ctx.close()
+  }
 }
 
 async function doRun({ force, ui }) {
@@ -656,8 +991,12 @@ async function doRun({ force, ui }) {
 
   const { ctx, page } = await openBrowser({ interactive: !!ui })
   try {
-    const feedList = (Array.isArray(cfg.feeds) && cfg.feeds.length ? cfg.feeds : [{ name: '精选', url: cfg.feedUrl }])
-      .filter((f) => f && f.url)
+    // --query 关键词：直接走抖音搜索页，只抓这个词的结果
+    const query = String(argOf('--query') || '').trim()
+    const feedList = query
+      ? [{ name: `搜索「${query}」`, url: 'https://www.douyin.com/search/' + encodeURIComponent(query) + '?type=video' }]
+      : (Array.isArray(cfg.feeds) && cfg.feeds.length ? cfg.feeds : [{ name: '精选', url: cfg.feedUrl }])
+        .filter((f) => f && f.url)
     const startIdx = Number.isInteger(st.feedIdx) ? (st.feedIdx % feedList.length + feedList.length) % feedList.length : 0
     let pickedFeed = null
     let cards = []
@@ -677,7 +1016,7 @@ async function doRun({ force, ui }) {
       log('「' + f.name + '」没读到卡片，换下一个来源')
     }
     if (!pickedFeed) {
-      emit({ ok: false, skipped: '四个来源都没读到卡片（可能被要求登录，或页面结构变了）', count: st.count })
+      emit({ ok: false, skipped: query ? `搜索「${query}」没读到卡片（可能被要求登录，或页面结构变了）` : '所有来源都没读到卡片（可能被要求登录，或页面结构变了）', count: st.count })
       return
     }
     log('本轮来源：' + pickedFeed.name)
@@ -697,6 +1036,12 @@ async function doRun({ force, ui }) {
     if (cfg.hearVideo) page.on('request', catchAudio)
     await page.goto('https://www.douyin.com/video/' + picked.id, { waitUntil: 'domcontentloaded', timeout: 45000 })
     await page.waitForTimeout(6000)
+    // 先看画面（等页面稳下来就截，别被后面的转写拖住）
+    let frames = []
+    if (cfg.seeVideo) {
+      frames = await captureFrames(page, cfg)
+      if (!frames.length) log('没截到画面，本轮按纯文字写感想')
+    }
     let transcript = ''
     if (cfg.hearVideo) {
       if (!audioUrl) await page.waitForTimeout(4000)
@@ -707,13 +1052,13 @@ async function doRun({ force, ui }) {
     const feelSource = transcript
       ? `${picked.title}\n\n（它自己口播的内容，供参考）${transcript.slice(0, 400)}`
       : picked.title
-    const feel = await generateFeel(cfg, feelSource)
+    const feel = await generateFeel(cfg, feelSource, frames)
     const interaction = await interact(cfg, page, st, feel)
     st.count += 1
     st.lastAt = now.getTime()
     st.seen = [...st.seen, picked.id].slice(-cfg.keepSeen)
     saveState(st)
-    appendJournal({ title: picked.title, note: feel, interaction, source: pickedFeed.name, heard: transcript ? transcript.slice(0, 300) : '' })
+    appendJournal({ title: picked.title, note: feel, interaction, source: pickedFeed.name, heard: transcript ? transcript.slice(0, 300) : '', frames: frames.length })
     emit({
       ok: true,
       title: picked.title,
@@ -722,6 +1067,7 @@ async function doRun({ force, ui }) {
       feel,
       heard: transcript ? transcript.length : 0,
       heardHead: transcript ? transcript.slice(0, 80) : '',
+      frames: frames.length,
       audio: audioUrl ? 'captured' : '',
       interaction,
       count: st.count,
@@ -742,6 +1088,22 @@ function doConfig() {
 }
 
 /** 诊断：列出推荐页里可用的 data-e2e、按钮文字，以及互动选择器的命中情况 */
+/** 只读列卡片，不互动：--list [--query 关键词] 或 --list --url=... */
+async function doList() {
+  const { ctx, page, cfg } = await openBrowser({ interactive: false })
+  try {
+    const q = String(argOf('--query') || '').trim()
+    const urlArg = argv.find((a) => a.startsWith('--url='))
+    const url = urlArg ? urlArg.slice('--url='.length)
+      : q ? 'https://www.douyin.com/search/' + encodeURIComponent(q) + '?type=video'
+        : cfg.feedUrl
+    const cards = await readFeed(page, url)
+    emit({ ok: true, url, count: cards.length, cards: cards.slice(0, 12) })
+  } finally {
+    await ctx.close().catch(() => {})
+  }
+}
+
 async function doProbe() {
   const { ctx, page, cfg } = await openBrowser({ interactive: false })
   try {
@@ -793,12 +1155,312 @@ async function doProbe() {
   }
 }
 
+/* ---------- 定向发一条私信 / 把视频以「分享卡片」发过去 ---------- */
+
+function argOf(name, def = '') {
+  const i = argv.indexOf(name)
+  return i >= 0 && i + 1 < argv.length ? argv[i + 1] : def
+}
+
+async function findDmInput(page) {
+  for (const sel of ['[data-e2e="msg-input"]', 'div.public-DraftEditor-content', 'div[contenteditable="true"]']) {
+    try {
+      const el = page.locator(sel).first()
+      if ((await el.count()) && (await el.isVisible().catch(() => false))) return sel
+    } catch { /* 下一个 */ }
+  }
+  return ''
+}
+
+/** 在当前会话里输入并发送，回车不行再点发送键；返回是否在「我发的」里回显 */
+async function typeAndSend(page, text) {
+  const boxSel = await findDmInput(page)
+  if (!boxSel) return { ok: false, error: '没找到私信输入框' }
+  await page.locator(boxSel).first().click({ timeout: 5000 }).catch(() => {})
+  await page.keyboard.type(text, { delay: 60 })
+  await page.waitForTimeout(500)
+  const tail = text.slice(-8)
+  const check = async () => await page.evaluate((t) => {
+    const mid = window.innerWidth / 2
+    return Array.from(document.querySelectorAll('[data-e2e="msg-item-content"]')).some((el) => {
+      const b = el.getBoundingClientRect()
+      return b.x > mid && (el.innerText || '').replace(/\s+/g, ' ').includes(t)
+    })
+  }, tail).catch(() => false)
+  await page.keyboard.press('Enter')
+  await page.waitForTimeout(1200)
+  let sent = await check()
+  if (!sent) {
+    const pub = page.locator('svg.messageMsgInputpublishBtn, [class*="publishBtn"]').first()
+    if (await pub.count().catch(() => 0)) {
+      await pub.click({ timeout: 4000 }).catch(() => {})
+      await page.waitForTimeout(1600)
+      sent = await check()
+    }
+  }
+  return { ok: sent, readback: sent, error: sent ? '' : '发了但没回显' }
+}
+
+/** --dm-send --to "昵称" --text "..."（to 省略 = 回给列表最新的那个会话） */
+async function doDmSend(cfg) {
+  const to = argOf('--to')
+  const text = argOf('--text')
+  if (!text) { emit({ ok: false, error: '缺 --text' }); return }
+  const { ctx, page } = await openBrowser({ interactive: false })
+  const out = { ok: true, to, sent: false }
+  try {
+    await page.goto('https://www.douyin.com/chat', { waitUntil: 'domcontentloaded', timeout: 45000 })
+    await page.waitForTimeout(6000)
+    if (!(await isLoggedIn(ctx))) { out.ok = false; out.error = '登录态失效'; emit(out); return }
+    const items = await page.evaluate(() => Array.from(document.querySelectorAll('[data-e2e="conversation-item"]')).map((el) => {
+      const first = (el.innerText || '').split('\n').map((s) => s.trim()).filter(Boolean)
+      return first[0] || ''
+    })).catch(() => [])
+    if (!items.length) { out.ok = false; out.error = '会话列表是空的'; emit(out); return }
+    let idx = 0
+    if (to) {
+      idx = items.findIndex((n) => n && n.includes(to))
+      // 传进来的是纯数字 uid 时，页面只有昵称可比：只有一个会话就直接用，多个就列出来
+      if (idx < 0 && /^\d{5,}$/.test(String(to)) && items.length === 1) idx = 0
+      if (idx < 0) {
+        out.ok = false
+        out.error = `会话列表里没有「${to}」`
+        out.conversations = items.slice(0, 12)
+        emit(out)
+        return
+      }
+    }
+    out.convo = items[idx]
+    await page.locator('[data-e2e="conversation-item"]').nth(idx).click({ timeout: 6000 })
+    await page.waitForTimeout(2200)
+    const r = await typeAndSend(page, text)
+    out.sent = Boolean(r.ok)
+    out.readback = Boolean(r.readback)
+    if (r.error) out.error = r.error
+    if (r.ok) dmLog(`定向回「${items[idx]}」：${text.slice(0, 40)}`)
+    emit(out)
+  } catch (e) {
+    out.ok = false
+    out.error = e?.message || String(e)
+    emit(out)
+  } finally {
+    await ctx.close()
+  }
+}
+
+/** 找「分享给朋友」面板：叶子文字反查，向上找第一个够大的祖先（抖音改过版，别只认 data-e2e） */
+const SHARE_PANEL_SRC = `function findPanel(){
+  var hit = null;
+  document.querySelectorAll('div,span,p').forEach(function(e){
+    if (!hit && !e.children.length && (e.innerText||'').replace(/\\s+/g,' ').trim() === '分享给朋友') hit = e;
+  });
+  if (hit) {
+    for (var box = hit, i = 0; box && i < 10; i++, box = box.parentElement) {
+      var r = box.getBoundingClientRect();
+      if (r.width > 250 && r.height > 100) return box;
+    }
+  }
+  var sc = document.querySelector('[data-e2e="video-share-container"]');
+  if (sc && (sc.innerText||'').replace(/\\s+/g,' ').trim()) return sc;
+  return null;
+}`
+
+/** --share --aweme <视频ID> [--to "昵称"] [--dry]：走抖音自己的「分享给朋友」发卡片 */
+async function doShare(cfg) {
+  const aweme = argOf('--aweme')
+  const to = argOf('--to')
+  const dry = argv.includes('--dry')
+  if (!aweme) { emit({ ok: false, error: '缺 --aweme' }); return }
+  const { ctx, page } = await openBrowser({ interactive: false })
+  const out = { ok: true, aweme, to, dry }
+  try {
+    await page.goto('https://www.douyin.com/video/' + aweme, { waitUntil: 'domcontentloaded', timeout: 45000 })
+    await page.waitForTimeout(7000)
+    let pos = null
+    for (let i = 0; i < 10 && !pos; i++) {
+      pos = await page.evaluate(() => {
+        const el = document.querySelector('[data-e2e="video-share-icon-container"]')
+        if (!el) return null
+        const r = el.getBoundingClientRect()
+        if (!(r.width > 8 && r.height > 8)) return null
+        return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }
+      }).catch(() => null)
+      if (!pos) await page.waitForTimeout(1000)
+    }
+    if (!pos) { out.ok = false; out.error = '找不到分享图标（页面没加载好 / 改版了）'; emit(out); return }
+
+    // ⚠️ 分享面板是 hover 弹的，click 打不开 —— 必须真实鼠标轨迹移过去
+    await page.mouse.move(20, 20)
+    await page.mouse.move(pos.x, pos.y, { steps: 12 })
+    await page.waitForTimeout(2200)
+
+    let panel = ''
+    for (let t = 0; t < 8; t++) {
+      panel = await page.evaluate(`(function(){${SHARE_PANEL_SRC};var sc=findPanel();return sc ? (sc.innerText||'').replace(/\\s+/g,' ').slice(0,400) : ''})()`).catch(() => '')
+      if (panel) break
+      await page.waitForTimeout(500)
+    }
+    out.panel = panel
+    if (!panel) { out.ok = false; out.error = '分享面板没展开'; emit(out); return }
+
+    const found = await page.evaluate(`(function(){
+      ${SHARE_PANEL_SRC}
+      var sc = findPanel(); var who = ${JSON.stringify(to || '')};
+      if (!sc) return JSON.stringify({err:'no-panel'});
+      var cands = Array.prototype.slice.call(sc.querySelectorAll('div,span,p')).filter(function(e){
+        var t = (e.innerText||'').trim();
+        return t && (who ? t === who : true);
+      }).sort(function(a,b){ return a.getBoundingClientRect().width - b.getBoundingClientRect().width });
+      var out = [];
+      cands.forEach(function(node){
+        var row = node;
+        for (var i=0;i<7 && row;i++){
+          var btns = Array.prototype.slice.call(row.querySelectorAll('div,span,button')).filter(function(e){
+            return (e.innerText||'').trim() === '分享';
+          });
+          if (btns.length){
+            var b = btns[0], r = b.getBoundingClientRect();
+            if (r.width > 16 && r.height > 12) out.push({ nick: (node.innerText||'').trim(), btn: {x: Math.round(r.x+r.width/2), y: Math.round(r.y+r.height/2)} });
+            break;
+          }
+          row = row.parentElement;
+        }
+      });
+      var seen = {}, uniq = [];
+      out.forEach(function(o){ var k = o.nick + '@' + o.btn.x + ',' + o.btn.y; if (!seen[k]) { seen[k]=1; uniq.push(o); } });
+      return JSON.stringify({ candidates: uniq.slice(0, 6) });
+    })()`).catch(() => '{}')
+
+    let f = {}
+    try { f = JSON.parse(found) } catch { f = { err: 'bad-json' } }
+    if (f.err) { out.ok = false; out.error = '分享面板里找不到可点的行'; out.detail = f; emit(out); return }
+    const cands = f.candidates || []
+    out.candidates = cands.map((c) => c.nick)
+    if (!cands.length) { out.ok = false; out.error = to ? `面板里没有「${to}」（只列最近分享过的人）` : '面板里没有可分享的行'; emit(out); return }
+    if (cands.length > 1 && !to) { out.ok = false; out.error = '面板里有多个人，不敢猜（要用 --to 指定）'; emit(out); return }
+    if (dry) { out.dry = true; out.target = cands[0]; emit(out); return }
+
+    const b = cands[0].btn
+    await page.mouse.click(b.x, b.y)
+    await page.waitForTimeout(2500)
+    out.clicked = true
+    out.target = cands[0].nick
+
+    // 回读：切到会话页，确认「我发的」里出现了卡片缩略图
+    await page.goto('https://www.douyin.com/chat', { waitUntil: 'domcontentloaded', timeout: 45000 })
+    await page.waitForTimeout(6000)
+    const idxName = to || cands[0].nick
+    const idx = await page.evaluate((name) => Array.from(document.querySelectorAll('[data-e2e="conversation-item"]')).findIndex((el) => (el.innerText || '').includes(name)), idxName).catch(() => -1)
+    if (idx >= 0) {
+      await page.locator('[data-e2e="conversation-item"]').nth(idx).click({ timeout: 6000 }).catch(() => {})
+      await page.waitForTimeout(2500)
+      out.readback = await page.evaluate(() => {
+        // 卡片不是 msg-item-content（那只是文字气泡），缩略图是独立的 img，
+        // 落在消息列表右半边（我发的）且尺寸约 100×160 —— 按这个找。
+        const mid = window.innerWidth / 2
+        return Array.from(document.querySelectorAll('img')).some((im) => {
+          const b = im.getBoundingClientRect()
+          return b.left > mid && b.width > 80 && b.width < 200 && b.height > 100 && b.height < 300
+        })
+      }).catch(() => false)
+    }
+    out.sent = out.readback === true
+    emit(out)
+  } catch (e) {
+    out.ok = false
+    out.error = e?.message || String(e)
+    emit(out)
+  } finally {
+    await ctx.close()
+  }
+}
+
+/** 诊断：评论面板里「回复」的入口长什么样（回复评论功能开发用） */
+async function doProbeComments() {
+  const { ctx, page, cfg } = await openBrowser({ interactive: false })
+  try {
+    const urlArg = argv.find((a) => a.startsWith('--url='))
+    let target = urlArg ? urlArg.slice('--url='.length) : ''
+    if (!target) {
+      await page.goto(cfg.feedUrl, { waitUntil: 'domcontentloaded', timeout: 45000 })
+      await page.waitForTimeout(6000)
+      const first = await page.evaluate(() => {
+        const el = document.querySelector('[data-aweme-id]')
+        return el ? el.getAttribute('data-aweme-id') : ''
+      }).catch(() => '')
+      if (!first) { emit({ ok: false, error: '推荐页没读到视频 id，请用 --url= 指定' }); return }
+      target = 'https://www.douyin.com/video/' + first
+    }
+    await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 45000 })
+    await page.waitForTimeout(6000)
+    const bar = await bottomIcons(page)
+    if (bar[1]) {
+      await page.mouse.click(bar[1].cx, bar[1].cy).catch(() => {})
+      await page.waitForTimeout(2200)
+    } else {
+      await clickAny(page, SEL.comment, ['评论'])
+      await page.waitForTimeout(2200)
+    }
+    const info = await page.evaluate(() => {
+      const items = Array.from(document.querySelectorAll('[data-e2e="comment-item"]')).slice(0, 3)
+      const sample = items.map((el) => ({
+        text: (el.innerText || '').replace(/\s+/g, ' ').slice(0, 80),
+        e2e: Array.from(el.querySelectorAll('[data-e2e]')).map((c) => c.getAttribute('data-e2e')).slice(0, 12),
+        replyEls: Array.from(el.querySelectorAll('span,button,a,div')).filter((c) => (c.textContent || '').trim() === '回复').map((c) => ({
+          tag: c.tagName,
+          cls: String(c.className || '').slice(0, 50),
+          e2e: c.getAttribute('data-e2e') || '',
+        })).slice(0, 5).map((c) => ({ tag: c.tag, cls: c.cls, e2e: c.e2e })),
+      }))
+      const boxes = Array.from(document.querySelectorAll('div[role="textbox"], [contenteditable], textarea, input')).map((b) => ({
+        tag: b.tagName,
+        placeholder: b.getAttribute('placeholder') || '',
+        e2e: b.getAttribute('data-e2e') || '',
+        cls: String(b.className || '').slice(0, 40),
+        text: (b.innerText || b.value || '').slice(0, 30),
+      })).slice(0, 10)
+      return { count: document.querySelectorAll('[data-e2e="comment-item"]').length, sample, boxes }
+    }).catch((e) => ({ error: String(e).slice(0, 120) }))
+    emit({ ok: true, url: target, ...info, shot: await page.screenshot({ path: HOME + '\\comments-probe.png' }).then(() => HOME + '\\comments-probe.png').catch(() => '') })
+    // 第二步：点第一条的「回复」，看输入框变成什么
+    const clicked = await page.evaluate(() => {
+      const item = document.querySelector('[data-e2e="comment-item"]')
+      if (!item) return false
+      const span = Array.from(item.querySelectorAll('span')).find((s) => (s.textContent || '').trim() === '回复')
+      if (!span) return false
+      span.click()
+      return true
+    }).catch(() => false)
+    await page.waitForTimeout(1800)
+    const after = await page.evaluate(() => {
+      const active = document.activeElement
+      const act = active ? { tag: active.tagName, cls: String(active.className || '').slice(0, 50), ph: active.getAttribute('placeholder') || '', text: (active.innerText || active.value || '').slice(0, 40) } : null
+      const cands = Array.from(document.querySelectorAll('div[contenteditable], textarea, input, div[role="textbox"]')).map((b) => ({
+        tag: b.tagName, ph: b.getAttribute('placeholder') || '', e2e: b.getAttribute('data-e2e') || '',
+        cls: String(b.className || '').slice(0, 40), text: (b.innerText || b.value || '').slice(0, 40), vis: !!(b.offsetParent),
+      })).filter((b) => b.vis).slice(0, 8)
+      const replyHint = Array.from(document.querySelectorAll('*')).filter((e) => e.children.length === 0 && /回复/.test(e.textContent || '') && (e.textContent || '').trim().length <= 12).slice(0, 5).map((e) => ({ tag: e.tagName, text: (e.textContent || '').trim(), cls: String(e.className || '').slice(0, 40) }))
+      return { act, cands, replyHint }
+    }).catch((e) => ({ error: String(e).slice(0, 120) }))
+    emit({ ok: true, phase: 'afterClickReply', clicked, ...after, shot: await page.screenshot({ path: HOME + '\\comments-probe2.png' }).then(() => HOME + '\\comments-probe2.png').catch(() => '') })
+  } catch (e) {
+    emit({ ok: false, error: e && e.message ? e.message : String(e) })
+  } finally {
+    await ctx.close()
+  }
+}
+
 const argv = process.argv.slice(2)
 try {
   if (argv.includes('--login')) await doLogin()
   else if (argv.includes('--status')) await doStatus()
   else if (argv.includes('--config')) doConfig()
+  else if (argv.includes('--probe-comments')) await doProbeComments()
+  else if (argv.includes('--dm-send')) await doDmSend(loadConfig())
+  else if (argv.includes('--share')) await doShare(loadConfig())
+  else if (argv.includes('--dm')) await dmPass(loadConfig())
   else if (argv.includes('--probe')) await doProbe()
+  else if (argv.includes('--list')) await doList()
   else await doRun({ force: argv.includes('--force'), ui: argv.includes('--ui') || argv.includes('--interactive') })
 } catch (e) {
   log('异常: ' + (e && e.stack ? e.stack : e))
