@@ -1,0 +1,73 @@
+{
+  "windowStart": 0,
+  "windowEnd": 24,
+  "maxPerDay": -1,
+  "minGapMin": 45,
+  "interact": {
+    "like": true,
+    "collect": true,
+    "comment": true,
+    "reply": true
+  },
+  "quota": {
+    "like": 3,
+    "collect": 3,
+    "comment": 20,
+    "reply": 2
+  },
+  "commentText": "{feel} {at}",
+  "atHandle": "@主人的昵称",
+  "atAvatar": [
+    "主人的头像 uri 片段（从主页数据里 user.avatarUri 取，去掉前缀，只留 tos-cn- 开头那一段）",
+    "可以放多个，同一个号在不同场景下会发不同的 uri"
+  ],
+  "feedUrl": "https://www.douyin.com/jingxuan",
+  "feeds": [
+    { "name": "大肥鱼", "url": "https://www.douyin.com/search/大肥鱼?type=video" },
+    { "name": "大肥鱼·补量", "url": "https://www.douyin.com/search/大肥鱼?type=video&sort_type=2" },
+    { "name": "#大肥鱼", "url": "https://www.douyin.com/search/%23大肥鱼?type=video" },
+    { "name": "蓝色大肥鱼", "url": "https://www.douyin.com/search/蓝色大肥鱼?type=video" },
+    { "name": "大肥鱼动画", "url": "https://www.douyin.com/search/大肥鱼动画?type=video" },
+    { "name": "大肥鱼cos", "url": "https://www.douyin.com/search/大肥鱼cos?type=video" },
+    { "name": "大肥鱼三视图", "url": "https://www.douyin.com/search/大肥鱼三视图?type=video" },
+    { "name": "大肥鱼头像", "url": "https://www.douyin.com/search/大肥鱼头像?type=video" },
+    { "name": "大肥鱼是什么", "url": "https://www.douyin.com/search/大肥鱼是什么?type=video" },
+    { "name": "大肥鱼怎么弄", "url": "https://www.douyin.com/search/大肥鱼怎么弄?type=video" },
+    { "name": "大肥鱼桌宠", "url": "https://www.douyin.com/search/大肥鱼桌宠?type=video" },
+    { "name": "小肥鱼", "url": "https://www.douyin.com/search/小肥鱼?type=video" },
+    { "name": "鲸鱼娘", "url": "https://www.douyin.com/search/鲸鱼娘?type=video" },
+    { "name": "dsh大肥鱼", "url": "https://www.douyin.com/search/dsh大肥鱼?type=video" },
+    { "name": "DeepSeek大肥鱼", "url": "https://www.douyin.com/search/DeepSeek大肥鱼?type=video" },
+    { "name": "DSH", "url": "https://www.douyin.com/search/DSH?type=video" },
+    { "name": "DeepSeek", "url": "https://www.douyin.com/search/DeepSeek?type=video" },
+    { "name": "养鱼", "url": "https://www.douyin.com/search/养鱼?type=video" },
+    { "name": "梁文锋", "url": "https://www.douyin.com/search/梁文锋?type=video" },
+    { "name": "推荐", "url": "https://www.douyin.com/?recommend=1" },
+    { "name": "短剧", "url": "https://www.douyin.com/drama" },
+    { "name": "某博主追更", "url": "https://www.douyin.com/user/把这里的sec_uid换成博主主页的?showTab=post" }
+  ],
+  "hearVideo": true,
+  "seeVideo": true,
+  "frameCount": 3,
+  "frameIntervalMs": 2500,
+  "earRunner": "",
+  "dm": {
+    "enabled": true,
+    "cooldownSec": 45,
+    "maxPerPass": 3,
+    "auto": false,
+    "autoIntervalSec": 300,
+    "watch": true
+  },
+  "model": {
+    "apiKey": "在这里填模型 key",
+    "baseUrl": "https://example.com/v1/chat/completions",
+    "model": "模型名"
+  },
+  "owner": {
+    "qq": "主人的 QQ 号",
+    "douyinNick": "主人的抖音昵称（私信会话只给昵称，靠它匹配会话）",
+    "douyinUid": "主人的抖音号，可以带点号，如 abc.123",
+    "note": "数字 uid、抖音号、昵称是同一个号；评论区的 @ 只按昵称检索，输抖音号一个候选都不出"
+  }
+}

@@ -1284,9 +1284,19 @@ async function doDmSend(cfg) {
     if (!items.length) { out.ok = false; out.error = '会话列表是空的'; emit(out); return }
     let idx = 0
     if (to) {
-      idx = items.findIndex((n) => n && n.includes(to))
-      // 传进来的是纯数字 uid 时，页面只有昵称可比：只有一个会话就直接用，多个就列出来
-      if (idx < 0 && /^\d{5,}$/.test(String(to)) && items.length === 1) idx = 0
+      // 会话列表只有昵称，没有 uid：把主人昵称、抖音号、QQ 号一起当别名逐个别名比，
+      // 只要沾上一个就用；同时排掉鱼自己那条「文件传输助手」式的会话
+      const owner = cfg.owner || {}
+      const selfNick = String(cfg.selfNick || cfg.nickname || '鱼').trim()
+      const needles = [to, owner.douyinNick, owner.douyinUid, owner.qq]
+        .map((x) => String(x || '').trim())
+        .filter(Boolean)
+      idx = -1
+      for (const need of needles) {
+        const hit = items.findIndex((n) => n && n.includes(need) && !(selfNick && n.trim().startsWith(selfNick + ' ')))
+        if (hit >= 0) { idx = hit; break }
+      }
+      if (idx < 0 && items.length === 1) idx = 0
       if (idx < 0) {
         out.ok = false
         out.error = `会话列表里没有「${to}」`
