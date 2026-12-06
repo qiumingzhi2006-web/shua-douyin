@@ -446,11 +446,63 @@ async function clickAny(page, selectors, texts) {
   return hit ? { ok: true, via: 'text:' + hit } : { ok: false, via: '' }
 }
 
-/** @ 之后在联想候选里挑同名项；挑不到就保留纯文本 */
-async function pickAt(page, at, waitMs) {
+/**
+ * @ 之后在联想候选里挑同名项；挑不到返回 false（调用方会退化成纯文字）。
+ *
+ * 2026-12 实测：网页版评论框键入 @xxx 后弹出的是
+ *   div.atBox-outside-container > div.atBox-inner-container > div.QLIVVPgY
+ *   （里面是头像 img + 昵称 span.lgAE_oZa）
+ * 点中后编辑区才出现 span.douyin_mention_word，也就是真正的「蓝字可点」提及。
+ * 原来那四个选择器（comment-at-item / role=option / at-list li / suggest li）一个都对不上，
+ * 所以历史上每次都是 matched=false、@ 只剩纯文本。
+ */
+async function pickAt(page, at, waitMs, cfg) {
   const name = at.replace(/^@/, '').trim()
   if (!name) return false
-  await page.waitForTimeout(waitMs)
+  // 同一个号在抖音不同场景会下发不同的头像 uri（详情页一套、@ 弹层另一套），所以指纹允许写成数组
+  const avRaw = (cfg && cfg.atAvatar) || ''
+  const avs = (Array.isArray(avRaw) ? avRaw : [avRaw]).map((s) => String(s).trim()).filter(Boolean)
+  // 弹层是异步渲染的，1.5s 常常还没出来，给个 2s 下限
+  await page.waitForTimeout(Math.max(Number(waitMs) || 0, 2000))
+
+  const hasMention = () => page.evaluate(() => !!document.querySelector('.douyin_mention_word')).catch(() => false)
+
+  const AT_ITEM = '.atBox-inner-container .QLIVVPgY, .atBox-outside-container .QLIVVPgY'
+
+  const target = await page.evaluate(({ nm, avs, sel }) => {
+    const scope = Array.from(document.querySelectorAll(sel))
+    if (!scope.length) return { ok: false }
+    const label = (it) => {
+      const lb = it.querySelector('.lgAE_oZa')
+      return ((lb ? lb.textContent : it.textContent) || '').trim()
+    }
+    const exact = scope.filter((it) => label(it) === nm)
+    const cands = exact.length ? exact : scope.filter((it) => label(it).includes(nm))
+    if (!cands.length) return { ok: false }
+    // 同名用户可能一屏 20 个：有头像指纹就只认指纹，认不出宁可不点（@ 错人比不 @ 更糟）
+    let pick = cands[0]
+    let byAvatar = false
+    if (avs.length) {
+      const byAv = cands.find((it) => {
+        const img = it.querySelector('img')
+        const src = img ? String(img.src) : ''
+        return src && avs.some((a) => src.includes(a))
+      })
+      if (byAv) { pick = byAv; byAvatar = true }
+      else return { ok: false, total: scope.length, reason: `同名 ${cands.length} 个，头像都没对上` }
+    }
+    return { ok: true, idx: scope.indexOf(pick), total: scope.length, text: label(pick), byAvatar }
+  }, { nm: name, avs, sel: AT_ITEM }).catch(() => ({ ok: false }))
+
+  if (target.ok) {
+    const it = page.locator(AT_ITEM).nth(target.idx)
+    await it.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {})
+    await it.click({ timeout: 5000 }).catch(() => {})
+    await page.waitForTimeout(900)
+    if (await hasMention()) return true
+  }
+
+  // 老布局兜底（别的客户端版本可能仍用结构化选择器）
   for (const sel of SEL.atItem) {
     try {
       const items = page.locator(sel)
@@ -459,11 +511,15 @@ async function pickAt(page, at, waitMs) {
         const it = items.nth(i)
         if (!(await it.isVisible().catch(() => false))) continue
         const t = (await it.innerText().catch(() => '')) || ''
-        if (t.includes(name)) { await it.click({ timeout: 3000 }); return true }
+        if (t.includes(name)) {
+          await it.click({ timeout: 3000 })
+          await page.waitForTimeout(700)
+          if (await hasMention()) return true
+        }
       }
     } catch { /* 换下一个选择器 */ }
   }
-  return false
+  return await hasMention()
 }
 
 /** 详情页视频下方那排图标（点赞/评论/收藏/分享）在桌面版没有 data-e2e，只能按几何位置找 */
@@ -657,9 +713,18 @@ async function interact(cfg, page, st, feel) {
               const after = text.slice(idx + at.length).trim()
               if (before) await page.keyboard.type(before, { delay: 60 })
               await page.keyboard.type(at, { delay: 100 })
-              result.mentioned = await pickAt(page, at, Number(cfg.mentionWaitMs) || 1500)
-              if (!result.mentioned) result.via.at = '联想候选没匹配到，@ 只作为文本留在评论里'
-              if (after) await page.keyboard.type(after, { delay: 60 })
+              result.mentioned = await pickAt(page, at, Number(cfg.mentionWaitMs) || 1500, cfg)
+              if (result.mentioned) {
+                if (after) await page.keyboard.type(after, { delay: 60 })
+              } else {
+                // 没变成真提及就别留着点不动的假 @：整段清掉，改成纯文字点名
+                await page.keyboard.press('Control+A').catch(() => {})
+                await page.keyboard.press('Backspace').catch(() => {})
+                await page.waitForTimeout(300)
+                const plain = `${before} ${name} ${after}`.replace(/\s+/g, ' ').trim()
+                await page.keyboard.type(plain, { delay: 60 })
+                result.via.at = '联想候选没匹配到，已改成纯文字点名（不带 @）'
+              }
             } else {
               await page.keyboard.type(text, { delay: 60 })
             }
